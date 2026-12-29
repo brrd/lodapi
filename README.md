@@ -24,7 +24,8 @@ const LodelSession = require("lodapi");
 
 const options = {
   concurrency: 2, // Default: Infinity
-  timeout: 10000 // Default: 30000
+  timeout: 10000, // Default: 30000
+  logDirectory: "./logs" // Default: current working directory
 };
 
 (async () => {
@@ -44,6 +45,13 @@ const options = {
   }
 })();
 ```
+
+### Log files
+
+Set `logDirectory` to an absolute path or a path relative to the working
+directory. Lodapi writes `lodapi-combined.log` and `lodapi-error.log` there,
+creating the directory if necessary. Sessions using the same directory share
+a logger. Sessions using different directories keep their log files separate.
 
 ## Warning
 

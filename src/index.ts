@@ -1,12 +1,13 @@
 import * as cheerio from "cheerio";
 import { createReadStream } from "fs";
 import { IncomingMessage, IncomingHttpHeaders } from "http";
+import { resolve } from "path";
 import PQueue from "p-queue";
 import * as request from "request";
 import { URL } from "url";
 import urljoin = require("url-join");
 import { parseForm } from "./utils";
-import { createLogger, format, transports } from "winston";
+import { format, transports } from "winston";
 import winston = require("winston");
 const { combine, timestamp, printf } = format;
 
@@ -114,7 +115,8 @@ interface InternalStyle {
 
 const defaults = {
   concurrency: Infinity,
-  timeout: 30000
+  timeout: 30000,
+  logDirectory: "."
 };
 
 const htpasswd = {
@@ -161,30 +163,30 @@ function getFormData ($:cheerio.CheerioAPI, selector: string) {
   return data;
 }
 
-// Init Logger
+// Share file transports only between sessions writing to the same directory.
+const loggers = new winston.Container();
 const myFormat = printf(({ level, message, timestamp }) => {
   return `${timestamp} ${level}: ${message}`;
 });
 
-const logger = createLogger({
-  level: 'info',
-  format: combine(
-    timestamp(),
-    myFormat
-  ),
-  transports: [
-    new transports.File({ filename: 'lodapi-error.log', level: 'error' }),
-    new transports.File({ filename: 'lodapi-combined.log' })
-  ]
-});
+function getLogger(logDirectory: string) {
+  const dirname = resolve(logDirectory);
+  if (loggers.has(dirname)) return loggers.get(dirname);
 
-if (process.env.NODE_ENV !== 'production') {
-  logger.add(new transports.Console({
-    format: format.combine(
-      format.colorize(),
-      format.simple()
-    )
-  }));
+  const logger = loggers.add(dirname, {
+    level: 'info',
+    format: combine(timestamp(), myFormat),
+    transports: [
+      new transports.File({ dirname, filename: 'lodapi-error.log', level: 'error' }),
+      new transports.File({ dirname, filename: 'lodapi-combined.log' })
+    ]
+  });
+  if (process.env.NODE_ENV !== 'production') {
+    logger.add(new transports.Console({
+      format: combine(format.colorize(), format.simple())
+    }));
+  }
+  return logger;
 }
 
 class LodelSession {
@@ -196,9 +198,13 @@ class LodelSession {
   logger: winston.Logger;
   isLodelAdmin?: boolean;
 
-  constructor(baseUrl: string, { concurrency = defaults.concurrency, timeout = defaults.timeout } = defaults) {
-    this.logger = logger;
-    logger.info(`New LodelSession`);
+  constructor(baseUrl: string, {
+    concurrency = defaults.concurrency,
+    timeout = defaults.timeout,
+    logDirectory = defaults.logDirectory
+  } = {}) {
+    this.logger = getLogger(logDirectory);
+    this.logger.info(`New LodelSession`);
     this.baseUrl = baseUrl;
     this.setConcurrency(concurrency);
     this.timeout = timeout;
@@ -210,7 +216,7 @@ class LodelSession {
   }
 
   async auth({ login, password }: Credentials) {
-    logger.info(`Auth`);
+    this.logger.info(`Auth`);
     const { response, body } = await this.request({
       description: "auth",
       exec: "/lodel/edition/login.php",
@@ -243,13 +249,13 @@ class LodelSession {
       timeout: this.timeout
     }, config);
 
-    const runRequest = () => new Promise<RequestResult>(function (resolve, reject) {
+    const runRequest = () => new Promise<RequestResult>((resolve, reject) => {
       const callback = (err: Error, response: request.Response, body: any) => {
         if (!err && expectedStatusCode && response.statusCode !== expectedStatusCode) {
           err = Error(`[request: ${description}] Unexpected status code: ${response.statusCode} (URL: ${requestConfig.url})`);
         }
         if (err) {
-          logger.error(err.message);
+          this.logger.error(err.message);
           return reject(err);
         };
         resolve({ response, body });
@@ -284,7 +290,7 @@ class LodelSession {
     const isAdmin = await this.checkLodelAdmin();
     if (isAdmin) return;
     const errMsg = "Lodeladmin access level is required for this action";
-    logger.error(errMsg);
+    this.logger.error(errMsg);
     throw new Error(errMsg);
   }
 
@@ -312,7 +318,7 @@ class LodelSession {
     })(body);
     if (availableTypes == null) {
       const errMsg = `Could not get types of parent ${idParent}`;
-      logger.error(errMsg);
+      this.logger.error(errMsg);
       throw new Error(errMsg);
     }
     return availableTypes;
@@ -386,7 +392,7 @@ class LodelSession {
         return "(" + text.replace(/(\n|\s)+/g, " ") + ")";
       })(body);
       const errMsg = `Can't get id of created entity ${lodelError}`;
-      logger.error(errMsg);
+      this.logger.error(errMsg);
       throw new Error(errMsg);
     }
     return parseInt(entityId, 10);
@@ -430,7 +436,7 @@ class LodelSession {
       const taskId = getTaskId(body);
       if (taskId == null) {
         const errMsg = `Could not get taskId for upload of doc ${filepath}`;
-        logger.error(errMsg);
+        this.logger.error(errMsg);
         throw new Error(errMsg);
       }
       return { taskId };
@@ -458,7 +464,7 @@ class LodelSession {
       })(body);
       if (status == null) {
         const errMsg = `Could not get OTX log for task ${taskId}: status is null`;
-        logger.error(errMsg);
+        this.logger.error(errMsg);
         throw new Error(errMsg);
       }
       return { taskId, status };
@@ -488,7 +494,7 @@ class LodelSession {
       const docId = getDocId(response.request.uri.href);
       if (docId == null) {
         const errMsg = `Error while uploading '${filepath}': could not get id after upload`;
-        logger.error(errMsg);
+        this.logger.error(errMsg);
         throw new Error(errMsg);
       }
       return { taskId, status, docId };
@@ -517,7 +523,7 @@ class LodelSession {
       const form = parseForm(body, "form#edit_ent");
       if (Object.keys(form).length === 0) {
         const errMsg = `uploadPdf: Could not get values from form of doc ${docId}`;
-        logger.error(errMsg);
+        this.logger.error(errMsg);
         throw new Error(errMsg);
       }
 
@@ -553,19 +559,19 @@ class LodelSession {
     const idType = Number(idTypeStr);
     if (!idType) {
       const errMsg = `Error: idType not found on index ${id}`;
-      logger.error(errMsg);
+      this.logger.error(errMsg);
       throw new Error(errMsg);
     }
     const relatedEntities: number[] = [];
-    $(".listEntities li").each(function (this: cheerio.Element) {
-      const href = $(this).find(".action .move + .item a").eq(0).attr("href") || "";
+    $(".listEntities li").each((_, item) => {
+      const href = $(item).find(".action .move + .item a").eq(0).attr("href") || "";
       const match = (href.match(/\d+$/) || [])[0] || "";
       if (match.length > 0) {
         const entityId = Number(match);
         relatedEntities.push(entityId);
       } else {
         const errMsg = `Error: missing related entity id in index ${id}`;
-        logger.error(errMsg);
+        this.logger.error(errMsg);
         throw new Error(errMsg);
       }
     });
@@ -593,7 +599,7 @@ class LodelSession {
       const form = parseForm(body, "form.entry");
       if (Object.keys(form).length === 0) {
         const errMsg = `editIndex: Could not get values from form of index ${id}`;
-        logger.error(errMsg);
+        this.logger.error(errMsg);
         throw new Error(errMsg);
       }
 
@@ -612,7 +618,7 @@ class LodelSession {
       const errText = $("form.entry span.error").text();
       if (errText) {
         const errMsg = `editIndex ${id}: ${errText}`;
-        logger.error(errMsg);
+        this.logger.error(errMsg);
         throw new Error(errMsg);
       }
       return Promise.resolve({ response, body });
@@ -624,7 +630,7 @@ class LodelSession {
   }
 
   deleteIndex(id: number, type: "entries" | "persons") {
-    logger.info(`deleteIndex ${id}`);
+    this.logger.info(`deleteIndex ${id}`);
 
     return this.request({
       description: `deleteIndex(id:${id})`,
@@ -662,7 +668,7 @@ class LodelSession {
       });
       if (!id) {
         const errMsg = `Could not find id from name ${name} (type ${idType})`;
-        logger.error(errMsg);
+        this.logger.error(errMsg);
         throw new Error(errMsg);
       }
       return id;
@@ -673,14 +679,14 @@ class LodelSession {
   }
 
   async editEntryName(id: number, name: string) {
-    logger.info(`editEntryName ${id}, ${name}`);
+    this.logger.info(`editEntryName ${id}, ${name}`);
 
     const getEntryType = async () => {
       const entry = await this.getEntry(id);
       const type = entry.idType;
       if (!type) {
         const errMsg = `Could not find type of entry ${id}`;
-        logger.error(errMsg);
+        this.logger.error(errMsg);
         throw new Error(errMsg);
       }
       return type;
@@ -702,14 +708,14 @@ class LodelSession {
   }
 
   async editEntryType(id: number, type: number) {
-    logger.info(`editEntryType ${id}, ${type}`);
+    this.logger.info(`editEntryType ${id}, ${type}`);
 
     const getEntryName = async () => {
       const entry = await this.getEntry(id);
       const name = entry.data["data[nom]"];
       if (!name) {
         const errMsg = `Could not find name of entry ${id}`;
-        logger.error(errMsg);
+        this.logger.error(errMsg);
         throw new Error(errMsg);
       }
       return name;
@@ -731,7 +737,7 @@ class LodelSession {
   }
 
   async associateEntries(idEntities: number[], idEntries: number[], idType?: number) {
-    logger.info(`associateEntries : idEntities ${idEntities}, idEntries ${idEntries}, idType ${idType}`);
+    this.logger.info(`associateEntries : idEntities ${idEntities}, idEntries ${idEntries}, idType ${idType}`);
 
     // Create entries query string
     const entriesQuery = await new Promise<string>((resolve, reject) => {
@@ -785,7 +791,7 @@ class LodelSession {
   async mergeEntries(idTargetEntry: number, idEntries: number[]) {
     idEntries = idEntries.filter((id) => id !== idTargetEntry);
 
-    logger.info(`mergeEntries : idTargetEntry ${idTargetEntry}, idEntries ${idEntries}`);
+    this.logger.info(`mergeEntries : idTargetEntry ${idTargetEntry}, idEntries ${idEntries}`);
 
     // First associate each entity related with each idEntries to idTarget
     const associateEntitiesAndDeleteEntries = (targetEntry: Entry) => {
@@ -812,7 +818,7 @@ class LodelSession {
   }
 
   editPersonName(id: number, name?: string, familyName?: string) {
-    logger.info(`editPersonName ${id}, ${name}, ${familyName}`);
+    this.logger.info(`editPersonName ${id}, ${name}, ${familyName}`);
     const data: { [key: string]: string } = {};
     if (name) {
       data["data[prenom]"] = name;
@@ -844,7 +850,7 @@ class LodelSession {
       const form = parseForm(body, "form#edit_ent");
       if (Object.keys(form).length === 0) {
         const errMsg = `resubmitEntity: Could not get values from form of doc ${docId}`;
-        logger.error(errMsg);
+        this.logger.error(errMsg);
         throw new Error(errMsg);
       }
 
@@ -866,7 +872,7 @@ class LodelSession {
   async mergePersons(idBase: number, idPersons: number[]) {
     idPersons = idPersons.filter((id) => id !== idBase);
 
-    logger.info(`mergePersons ${idBase}, ${idPersons}`);
+    this.logger.info(`mergePersons ${idBase}, ${idPersons}`);
 
     const updatePersonsData = (base: Entry) => {
       const data = base.data;
@@ -902,7 +908,7 @@ class LodelSession {
     const checkResult = ({ response, body }: RequestResult) => {
       if (!body.includes("Importation des données réussie")) {
         const errMsg = `Could not find restoreBackup success message (${file})`;
-        logger.error(errMsg);
+        this.logger.error(errMsg);
         throw new Error(errMsg);
       }
     };
